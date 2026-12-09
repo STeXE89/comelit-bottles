@@ -62,8 +62,8 @@
 set -Eeuo pipefail
 
 TITLE="Comelit software on Bottles (Linux)"
-VERSION="1.3.0"
-RELEASE_DATE="2026-10-26"
+VERSION="1.4.0"
+RELEASE_DATE="2026-12-09"
 AUTHORS="STeXE89 <8591354+STeXE89@users.noreply.github.com> and contributors (see AUTHORS)"
 HOMEPAGE="https://github.com/STeXE89/comelit-bottles"
 

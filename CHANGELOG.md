@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to Comelit software on Bottles (Linux). Dates are release dates (YYYY-MM-DD); authors are listed in [AUTHORS](AUTHORS).
 
-## [Unreleased]
+## [1.4.0] - 2026-12-09
 ### Added
 - Update guard: the update windows of the programs are closed (Cancel) and their own updaters stopped, with a message to update with the script, which keeps the backup, the data and the Wine setup (`NO_UPDATE_GUARD=1` turns it off)
 - VIP Manager local connections change the address of the network interface on Linux, through NetworkManager, without root, sudo or a password at each change: a connection of the user for wired interfaces, the active connection for Wi-Fi (`NO_NET_BRIDGE=1` turns it off)
