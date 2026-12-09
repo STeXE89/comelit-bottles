@@ -1,6 +1,16 @@
 # Changelog
 All notable changes to Comelit software on Bottles (Linux). Dates are release dates (YYYY-MM-DD); authors are listed in [AUTHORS](AUTHORS).
 
+## [Unreleased]
+### Added
+- Update guard: the update windows of the programs are closed (Cancel) and their own updaters stopped, with a message to update with the script, which keeps the backup, the data and the Wine setup (`NO_UPDATE_GUARD=1` turns it off)
+- VIP Manager local connections change the address of the network interface on Linux, through NetworkManager, without root, sudo or a password at each change: a connection of the user for wired interfaces, the active connection for Wi-Fi (`NO_NET_BRIDGE=1` turns it off)
+- `WINE_TIMEOUT` option: a Wine step that does not end is stopped after 30 minutes (dependencies 60), showing the Windows processes that kept it open
+
+### Fixed
+- VIP Manager settings (cloud account, connections, options) lost after an update: the settings of the previous version are copied to the new one before its first start, and VIP Manager's automatic backup is refreshed; VIP Manager 2.19 and later, which lose the connection lists in their own import, load them from that backup
+- Installation that could wait forever for a Windows process, as on slow PCs and virtual machines: the .NET optimization service no longer starts with every Wine session, and the waits for the end of the Wine session are limited by `WINE_TIMEOUT`
+
 ## [1.3.0] - 2026-10-26
 ### Added
 - Program data (projects and settings) copied before every installer and put back for each file the installer replaced or removed: the Comelit packages ship their database as a file of the package and an update installs an empty one over it (`NO_DATA_GUARD=1` turns it off)

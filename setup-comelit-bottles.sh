@@ -25,7 +25,8 @@
 #  At start the script checks for a new release of itself on GitHub and, after
 #  confirmation, updates its own files and restarts.
 #  New versions are downloaded from Comelit Pro and installed in place after a full
-#  backup of the bottle.
+#  backup of the bottle, keeping projects and settings.
+#  The programs' own update windows are closed; VIP Manager's address changes go to NetworkManager.
 #  Specific versions: put a program's zip or installer (Setup_*.exe, Setup.msi) in
 #  versions/ to install, update, reinstall (same version, different installer) or
 #  downgrade (asks first) to that version; remove it to follow Comelit Pro again (an
@@ -42,6 +43,9 @@
 #    SKIP_UPDATE=1         do not update Bottles/Flatpak runtimes
 #    NO_BACKUP=1           no backup before updates
 #    NO_DATA_GUARD=1       do not save and put back the program data around the installers
+#    NO_UPDATE_GUARD=1     leave the programs' own update windows and updaters alone
+#    NO_NET_BRIDGE=1       do not apply on Linux the network address changes of the programs
+#    WINE_TIMEOUT=1800     seconds before a Wine step that does not end is stopped (dependencies: twice)
 #    KEEP_BACKUPS=2        full backups kept per bottle
 #    KEEP_ZIPS=2           installer zips kept per program
 #    COM_DEV=/dev/ttyACM0  devices mapped to COM1.. (comma separated) instead of auto-detection
@@ -117,6 +121,16 @@ declare -A DATA=( [vipmanager]='ProgramData/Comelit/VIPManager ProgramData/Comel
 # Unattended install switches (Advanced Installer exe, Visual Studio MSI). The wizards'
 # custom skins are not drawn correctly by Wine and add failure points.
 declare -A SILENT_ARGS=( [vipmanager]="/exenoui /qn" [safemanager]="/qn ALLUSERS=1" [simpleprog]="/exenoui /qn" )
+# Update guard: update window titles, updater process name and path; UPD_GATED titles only when UPD_FEED is newer.
+declare -A UPD_TITLE=(
+  [vipmanager]='^(Download complete|Download completato|Download abgeschlossen|Descarga completada|Téléchargement complété|Downloaden voltooid|Pobieranie zakończone|Transferência concluída|Загрузка завершена|İndirme tamamlandı)$'
+  [safemanager]='^(Aggiornamento Safemanager|Safemanager update|Safemanager-update|Actualización de Safemanager|Mise à jour de Safemanager)$'
+  [simpleprog]='^SimpleProg$' )
+declare -A UPD_NAME=( [vipmanager]=setup [safemanager]=Setup [simpleprog]=update )
+declare -A UPD_PATH=( [vipmanager]='\\VIPManagerInstaller\\setup\.exe$' [safemanager]='\\Temp\\.*\\Setup\\Setup\.exe$'
+                      [simpleprog]='\\Temp\\(.*\\)?update\.exe$' )
+declare -A UPD_GATED=( [simpleprog]=1 )
+declare -A UPD_FEED=( [simpleprog]="https://staticpro.comelitgroup.com/filescms/SimpleProg/SimpleProg.xml" )
 if [[ -z "${SEPARATE_BOTTLES:-}" ]]; then
   for t in "${ALL_TARGETS[@]}"; do BOTTLE[$t]="$SHARED_BOTTLE"; RUNNER[$t]="$LATEST_RUNNER"; done
 fi
@@ -196,7 +210,10 @@ run_live() {
     sleep 1
   done
   printf '\r\e[K'
-  wait "$pid"
+  local rc=0 l
+  wait "$pid" || rc=$?
+  while IFS= read -r l; do c_warn "${l#comelit-bottles: }"; done < <(grep -a '^comelit-bottles: ' "$log" 2>/dev/null || true)
+  return "$rc"
 }
 
 # Runs a command in foreground keeping its own progress output, with a copy in <log>
@@ -236,14 +253,23 @@ bottles_running() {  # the Bottles window is open (the script's own sandboxes do
 bottle_exists()   { [[ -f "$BOTTLES_DIR/$1/bottle.yml" ]]; }
 runner_of()       { sed -n 's/^Runner:[[:space:]]*//p' "$BOTTLES_DIR/$1/bottle.yml" | tr -d "'\""; }
 
+WINE_TIMEOUT="${WINE_TIMEOUT:-1800}"
+[[ "$WINE_TIMEOUT" =~ ^[1-9][0-9]*$ ]] || WINE_TIMEOUT=1800
+WINE_FNS='wine_ps() { local p; for p in /proc/[0-9]*/cmdline; do tr "\0" " " <"$p" 2>/dev/null; echo; done | sed "s/ *\$//" \
+  | grep -aiE "^[a-z]:[\\/]" | grep -aivE "[\\/](services|plugplay|winedevice|svchost|rpcss|explorer|conhost|start)\.exe( |\$)" | sort -u; }
+wine_stop() { echo "comelit-bottles: timeout: $1 did not end in $WINE_TIMEOUT s: stopped. Windows processes left:"; wine_ps | sed "s/^/comelit-bottles:   /"; wineserver -k; }
+wine_run() { timeout "$WINE_TIMEOUT" "$@"; local r=$?; [ "$r" != 124 ] || wine_stop "${1##*/} ${2##*[\\/]}"; return "$r"; }
+wine_wait() { timeout "$WINE_TIMEOUT" wineserver -w || wine_stop "the Wine session"; }
+'
+
 bsh() {  # bsh <bottle> <command>: bash inside the Bottles sandbox (BSH_RUNNER overrides the runner)
   local b="$1" own r pre=""; shift
   own="$(runner_of "$b")"; r="$RUNNERS_DIR/${BSH_RUNNER:-$own}/bin"
   # two Wine versions cannot share a prefix at the same time: wait for the bottle's own wineserver
-  [[ -z "${BSH_RUNNER:-}" || "$BSH_RUNNER" == "$own" ]] || pre="'$RUNNERS_DIR/$own/bin/wineserver' -w 2>/dev/null; "
+  [[ -z "${BSH_RUNNER:-}" || "$BSH_RUNNER" == "$own" ]] || pre="timeout $WINE_TIMEOUT '$RUNNERS_DIR/$own/bin/wineserver' -w 2>/dev/null; "
   flatpak run --command=bash --env=WINEPREFIX="$BOTTLES_DIR/$b" --env=WINE="$r/wine" \
-    --env=WINESERVER="$r/wineserver" --env=WINEDEBUG="${WINEDEBUG:--all}" \
-    --env=PATH="$r:/app/bin:/usr/bin:/bin" "$APP_ID" -c "$pre$*"
+    --env=WINESERVER="$r/wineserver" --env=WINEDEBUG="${WINEDEBUG:--all}" --env=WINE_TIMEOUT="$WINE_TIMEOUT" \
+    --env=PATH="$r:/app/bin:/usr/bin:/bin" "$APP_ID" -c "$WINE_FNS$pre$*"
 }
 
 prefix_busy() { pgrep -f "$BOTTLES_DIR/$1/drive_c" >/dev/null 2>&1; }  # a program of the bottle is running
@@ -320,6 +346,18 @@ dotnet_host_config() {
     printf '%s\r\n' '<?xml version="1.0" encoding="utf-8"?>' '<configuration>' \
       '  <startup useLegacyV2RuntimeActivationPolicy="true">' '    <supportedRuntime version="v4.0"/>' \
       '  </startup>' '</configuration>' >"$f"
+  done
+}
+
+# The .NET optimization service keeps every Wine session (and wineserver -w) busy.
+dotnet_no_ngen_service() {  # <bottle>
+  local b="$1" s v
+  for s in clr_optimization_v4.0.30319_32 clr_optimization_v4.0.30319_64; do
+    v="$(K="[System\\\\ControlSet001\\\\Services\\\\$s]" awk 'index($0, ENVIRON["K"]) == 1 { f = 1; next }
+           /^\[/ { f = 0 } f && /^"Start"=dword:/ { sub(/.*dword:/, ""); print; exit }' "$BOTTLES_DIR/$b/system.reg")" || true
+    [[ -n "$v" && "$v" != 00000004 ]] || continue
+    wine_reg "$b" "HKLM\\System\\CurrentControlSet\\Services\\$s" Start REG_DWORD 4
+    c_ok "$b: .NET optimization service $s off"
   done
 }
 
@@ -690,6 +728,34 @@ ensure_dialout() {
   fi
 }
 
+NET_RULE=/etc/polkit-1/rules.d/49-comelit-bottles.rules
+ensure_net_control() {
+  local perms
+  [[ -z "${NO_NET_BRIDGE:-}" ]] || return 0
+  command -v nmcli >/dev/null || { c_warn "NetworkManager (nmcli) not found: network address changes of the programs not applied"; return 0; }
+  perms="$(nmcli -t -f PERMISSION,VALUE general permissions 2>/dev/null)" || return 0
+  if grep -qx 'org.freedesktop.NetworkManager.network-control:yes' <<<"$perms" \
+     && grep -qx 'org.freedesktop.NetworkManager.settings.modify.own:yes' <<<"$perms"; then
+    c_ok "NetworkManager: address changes of the programs without password"; return 0
+  fi
+  if [[ "$(cat "$STATE_DIR/net-rule" 2>/dev/null)" == "$USER" ]]; then
+    c_ok "NetworkManager: address changes of the programs allowed ($NET_RULE)"; return 0
+  fi
+  [[ -d "$(dirname "$NET_RULE")" ]] || { c_warn "polkit rules not supported: NetworkManager will ask for the password at every address change"; return 0; }
+  c_info "Allowing $USER to change the network address through NetworkManager without password (sudo password may be asked)"
+  if printf '%s\n' '// Generated by setup-comelit-bottles.sh: the Comelit programs change the address of the network' \
+       '// interface through NetworkManager without asking for a password.' \
+       'polkit.addRule(function (action, subject) {' \
+       '  if ((action.id == "org.freedesktop.NetworkManager.network-control" ||' \
+       '       action.id == "org.freedesktop.NetworkManager.settings.modify.own") &&' \
+       "      subject.user == $(json_str "$USER") && subject.local && subject.active) {" \
+       '    return polkit.Result.YES;' '  }' '});' | sudo tee "$NET_RULE" >/dev/null; then
+    echo "$USER" >"$STATE_DIR/net-rule"; c_ok "NetworkManager: address changes of the programs allowed ($NET_RULE)"
+  else
+    c_warn "polkit rule not written: NetworkManager may ask for the password at every address change"
+  fi
+}
+
 # GNOME (Mutter) and Cinnamon (Muffin) report "not responding" after 5 s; Wine windows stay
 # silent while the program is busy loading. KDE Plasma, XFCE and MATE check only on close.
 tune_not_responding() {
@@ -724,6 +790,7 @@ preflight() {
   ensure_host_tools
   ensure_bottles
   ensure_dialout
+  ensure_net_control
   tune_not_responding
   update_winetricks
   step_end preflight
@@ -767,7 +834,7 @@ apply_runner() {  # switch runner, keeping the prefix and its data
     bcli edit -b "$b" --runner "$want" >>"$LOG_DIR/$b-edit.log" 2>&1 || true
     [[ "$(runner_of "$b")" == "$want" ]] || sed -i "s|^Runner:.*|Runner: $want|" "$BOTTLES_DIR/$b/bottle.yml"
     c_ok "$b: runner $cur → $want"
-    run_live "$LOG_DIR/$b-wineboot.log" bsh "$b" 'wineboot -u; wineserver -w' || c_warn "wineboot reported errors"
+    run_live "$LOG_DIR/$b-wineboot.log" bsh "$b" 'wine_run wineboot -u; wine_wait' || c_warn "wineboot reported errors"
     set_winver "$b"
   fi
   step_end runner
@@ -812,7 +879,8 @@ install_deps() {  # one winetricks run per verb
   runner="$(deps_runner)"
   for v in $2; do
     step_begin "$v" "$b: dependency $v ($runner)"
-    if BSH_RUNNER="$runner" run_live "$LOG_DIR/$b-winetricks-$v.log" bsh "$b" "\"$WINETRICKS\" --unattended $force $v" \
+    if BSH_RUNNER="$runner" run_live "$LOG_DIR/$b-winetricks-$v.log" \
+         bsh "$b" "WINE_TIMEOUT=$((WINE_TIMEOUT * 2)) wine_run \"$WINETRICKS\" --unattended $force $v" \
        && { [[ "$v" != dotnet48 ]] || dotnet_ok "$b"; }; then
       c_ok "$v installed"
     else
@@ -1040,7 +1108,7 @@ uninstall_program() {  # <target>: remove the installed version (msiexec /x <Pro
   local t="$1" code; code="$(msi_product_code "$t")"
   if [[ -z "$code" ]]; then c_warn "${TITLE[$t]}: product code not found, installing over the current version"; return 0; fi
   c_info "${TITLE[$t]}: removing $(version_of "$t") ($code)"
-  BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-uninstall.log" bsh "${BOTTLE[$t]}" "wine msiexec /x \"$code\" /qn; wineserver -w" \
+  BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-uninstall.log" bsh "${BOTTLE[$t]}" "wine_run wine msiexec /x \"$code\" /qn; wine_wait" \
     || c_warn "${TITLE[$t]}: uninstaller error (log: $LOG_DIR/$t-uninstall.log)"
 }
 
@@ -1113,13 +1181,13 @@ setup_args() { [[ -n "${SETUP_WIZARD:-}" ]] || echo "${SILENT_ARGS[$1]:-}"; }
 
 msi_install() {  # <target> <msi> <mode>
   local t="$1" b="${BOTTLE[$1]}" msi="$2" code
-  local cmd="wine msiexec /i \"$msi\" $(setup_args "$t") /l*v \"Z:$LOG_DIR/$t-msi.log\"; wineserver -w"
+  local cmd="wine_run wine msiexec /i \"$msi\" $(setup_args "$t") /l*v \"Z:$LOG_DIR/$t-msi.log\"; wine_wait"
   BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-install.log" bsh "$b" "$cmd" || true
   # Same ProductCode already installed (1638): remove it, then install again
   [[ "$3" == update ]] && tr -d '\0' <"$LOG_DIR/$t-msi.log" 2>/dev/null | grep -qE 'Error 1638|returning 1638' || return 0
   code="$(msi_product_code "$t")"; [[ -n "$code" ]] || return 0
   c_info "${TITLE[$t]}: removing previous version $code"
-  BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-uninstall.log" bsh "$b" "wine msiexec /x \"$code\" /qb; wineserver -w" || true
+  BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-uninstall.log" bsh "$b" "wine_run wine msiexec /x \"$code\" /qb; wine_wait" || true
   BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-install.log" bsh "$b" "$cmd" || true
 }
 
@@ -1169,11 +1237,11 @@ run_installer() {  # <target> <install|update|downgrade|reinstall|replace>
   else c_info "${TITLE[$t]}: installing $(basename "$setup") unattended${old:+ (installed: $old)}"; fi
   if matches "$setup" '*.msi'; then msi_install "$t" "$setup" "$mode"
   else BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-install.log" \
-         bsh "$b" "cd \"$(dirname "$setup")\" && wine \"$(basename "$setup")\" $(setup_args "$t"); wineserver -w" \
+         bsh "$b" "cd \"$(dirname "$setup")\" && wine_run wine \"$(basename "$setup")\" $(setup_args "$t"); wine_wait" \
          || c_warn "${TITLE[$t]}: installer error (log: $LOG_DIR/$t-install.log)"; fi
   c_info "${TITLE[$t]}: waiting for Wine to exit (close the program if it opened)"
-  BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-wait.log" bsh "$b" 'wineserver -w' || true
-  [[ "$mode" == install ]] || restore_data "$t"
+  BSH_RUNNER="$(deps_runner)" run_live "$LOG_DIR/$t-wait.log" bsh "$b" 'wine_wait' || true
+  [[ "$mode" == install ]] || { restore_data "$t"; carry_settings "$t"; }
   if [[ -n "$(installed_exe "$t")" ]]; then
     fingerprint "${ZIPFILE[$t]}" >"$STATE_DIR/$t.state"
     if [[ -n "${PIN_FILE[$t]:-}" ]]; then pin_hash "$t"; echo "${PIN_ID[$t]}" >"$STATE_DIR/$t.pin"
@@ -1208,6 +1276,7 @@ register_program() {  # only if Bottles does not list it already
   elif bcli add -b "$b" -n "$name" -p "$exe" >>"$LOG_DIR/$t-add.log" 2>&1; then
     c_ok "${TITLE[$t]}: $name added to Bottles"
   fi
+  program_helpers "$t" "$exe"
   [[ -n "${NO_MENU:-}" ]] || menu_entry "$t" "$exe"
 }
 
@@ -1228,8 +1297,9 @@ menu_icon() {  # <target> <exe>: PNG from the exe icon (or an .ico next to it), 
 }
 
 menu_entry() {  # <target> <exe>: launcher + .desktop in the host applications menu
-  local t="$1" exe="$2" b="${BOTTLE[$1]}" launcher desktop
+  local t="$1" exe="$2" b="${BOTTLE[$1]}" launcher desktop hd base
   launcher="$SHARE_DIR/comelit-$t.sh"; desktop="$APPS_DIR/comelit-$t.desktop"
+  hd="$(helpers_dir "$b")"; base="$(basename "$exe")"
   mkdir -p "$SHARE_DIR" "$APPS_DIR"
   {
     echo '#!/bin/bash'
@@ -1240,8 +1310,27 @@ menu_entry() {  # <target> <exe>: launcher + .desktop in the host applications m
       printf 'msg="$(com_sync "$app" %q %q %q 0)"\n' "$BOTTLES_DIR/$b" "$RUNNERS_DIR" "$SHARE_DIR/$b.com"
       echo '[[ -z "$msg" ]] || ! command -v notify-send >/dev/null || notify-send "$title" "$msg"'
     fi
-    # start from the program folder (relative paths), through Bottles
-    echo 'exec flatpak run --command=sh "$app" -c '\''cd "$1" && exec bottles-cli run -b "$2" -e "$3"'\'' sh "$dir" "$bottle" "$exe"'
+    if [[ -z "${NO_NET_BRIDGE:-}" && -f "$(dirname "$exe")/netsh.exe" ]]; then
+      declare -f net_apply net_bridge
+      printf 'net_bridge %q "$title" %q &\n' "$hd/netsh" "[\\/]${base//./\\.}( |\$)"
+    fi
+    guard=""
+    if [[ -z "${NO_UPDATE_GUARD:-}" && -f "$hd/comelit-guard.exe" && -f "$hd/guard-$t.conf" ]]; then
+      guard="$hd/comelit-guard.exe"
+      if [[ -n "${UPD_FEED[$t]:-}" ]]; then   # the program's own version check, for the gated title
+        printf 'flag=%q\nrm -f "$flag"\n' "$hd/guard-$t.newer"
+        echo '('
+        declare -f ver_cmp | sed 's/^/  /'
+        printf '  v="$(curl -fsS -m 10 %q 2>/dev/null | sed -n '\''s:.*<softwareVersion>\\([^<]*\\)</softwareVersion>.*:\\1:p'\'' | head -1)"\n' "${UPD_FEED[$t]}"
+        printf '  [[ -z "$v" || "$(ver_cmp "$v" %q)" != 1 ]] || : >"$flag"\n' "$(version_of "$t")"
+        echo ') >/dev/null 2>&1 &'
+      fi
+    fi
+    printf 'guard=%q\ntarget=%q\n' "$guard" "$t"
+    echo 'flatpak run --command=sh "$app" -c '\''cd "$1" || exit 1'
+    echo '  if [ -n "$4" ]; then (sleep 3; exec bottles-cli run -b "$2" -e "$4" "$5") >/dev/null 2>&1 & fi'
+    echo '  bottles-cli run -b "$2" -e "$3"; r=$?; wait; exit $r'\'' sh "$dir" "$bottle" "$exe" "$guard" "$target"'
+    echo 'wait'
   } >"$launcher"
   chmod +x "$launcher"
   cat >"$desktop" <<DESKTOP
@@ -1257,6 +1346,371 @@ StartupWMClass=$(basename "$exe" | tr '[:upper:]' '[:lower:]')
 DESKTOP
   command -v update-desktop-database >/dev/null && update-desktop-database "$APPS_DIR" 2>/dev/null || true
   c_ok "${TITLE[$t]}: menu entry \"${TITLE[$t]}\""
+}
+
+# -----------------------------------------------------------------------------
+# Program helpers: settings across versions, netsh bridge, update guard
+# -----------------------------------------------------------------------------
+version4() { awk -F. -v OFS=. '{ for (i = NF + 1; i <= 4; i++) $i = 0; print }' <<<"$1"; }
+carry_settings() {  # <target>
+  local t="$1" exe name new d v best bk
+  exe="$(installed_exe "$t")"; [[ -n "$exe" ]] || return 0
+  name="$(basename "$exe")"; new="$(version_of "$t")"; [[ -n "$new" ]] || return 0
+  new="$(version4 "$new")"
+  for d in "$(data_root "$t")"/users/*/AppData/Local/*/"$name"_Url_*/; do
+    [[ -d "$d" && ! -f "$d$new/user.config" ]] || continue
+    best=""
+    for v in "$d"*/; do
+      v="$(basename "$v")"
+      [[ -f "$d$v/user.config" && "$(ver_cmp "$v" "$new")" == -1 ]] || continue
+      [[ -n "$best" && "$(ver_cmp "$v" "$best")" != 1 ]] || best="$v"
+    done
+    [[ -n "$best" ]] || continue
+    mkdir -p "$d$new"; cp -p "$d$best/user.config" "$d$new/user.config"
+    c_ok "${TITLE[$t]}: settings of $best carried over to $new"
+  done
+}
+vip_connections() {  # <user.config>: the connection lists as a VIP Manager .vipconnections file
+  awk 'match($0, /<setting name="(Local|Remote)ConnectionList"/) { k = substr($0, RSTART + 15, RLENGTH - 16); on = 1; v = ""; next }
+    on && /<value \/>/ { out[k] = ""; on = 0; next }
+    on { v = v (v == "" ? "" : "\n") $0
+         if (index($0, "</value>")) { sub(/^[ \t]*<value>/, "", v); sub(/<\/value>.*$/, "", v); out[k] = v; on = 0 } }
+    END { printf "<Connections>\n  <LocalConnectionList>%s</LocalConnectionList>\n  <RemoteConnectionList>%s</RemoteConnectionList>\n</Connections>", out["LocalConnectionList"], out["RemoteConnectionList"] }' "$1"
+}
+vip_backup() {  # <target>
+  local t="$1" u d v best src bk
+  for u in "$(data_root "$t")"/users/*/AppData/Local/Comelit_Group_SpA; do
+    ! cat "$u"/VipManager2/Settings/*.config 2>/dev/null | grep -q '<\(Local\|Remote\)Connection>' || continue
+    best=""
+    for d in "$u"/VipManager.exe_Url_*/*/; do
+      v="$(basename "$d")"
+      [[ -f "${d}user.config" ]] && grep -q '&lt;\(Local\|Remote\)Connection&gt;' "${d}user.config" || continue
+      [[ -n "$best" && "$(ver_cmp "$v" "$best")" != 1 ]] || { best="$v"; src="${d}user.config"; }
+    done
+    [[ -n "$best" ]] || continue
+    bk="${u%%/AppData/Local/*}/Documents/VipManager/AutomaticBackUp"
+    mkdir -p "$bk"; cp "$src" "$bk/$best.vipsettings"; vip_connections "$src" >"$bk/$best.vipconnections"
+    c_ok "${TITLE[$t]}: automatic backup refreshed with the connections of $best"
+  done
+}
+
+# netsh.exe and comelit-guard.exe, compiled in the bottle with its csc.
+helper_netsh_cs() {
+  cat <<'CS_END'
+// netsh: IPv4 address commands go to the launcher (NetworkManager), the rest to Wine's netsh.
+using System;
+using System.Diagnostics;
+using System.IO;
+using System.Text;
+using System.Threading;
+
+static class Netsh
+{
+    static bool Is(string[] a, int i, params string[] words)
+    {
+        if (a.Length <= i) return false;
+        foreach (string w in words) if (string.Equals(a[i], w, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
+    }
+
+    static int Main(string[] a)
+    {
+        bool address = Is(a, 0, "interface", "int") && Is(a, 1, "ip", "ipv4") && Is(a, 2, "set") && Is(a, 3, "address", "addr");
+        bool iface = Is(a, 0, "interface", "int") && Is(a, 1, "set") && Is(a, 2, "interface");
+        if (iface) { Console.WriteLine("Ok."); return 0; }
+        if (!address) return Forward(a);
+
+        string dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"comelit-bottles\netsh");
+        Directory.CreateDirectory(dir);
+        string id = DateTime.UtcNow.Ticks + "-" + Process.GetCurrentProcess().Id;
+        string tmp = Path.Combine(dir, id + ".tmp"), req = Path.Combine(dir, id + ".req"), res = Path.Combine(dir, id + ".res");
+        File.WriteAllText(tmp, string.Join("\n", a) + "\n", new UTF8Encoding(false));
+        File.Move(tmp, req);
+        for (int i = 0; i < 45; i++)   // the programs wait 5 s for netsh
+        {
+            Thread.Sleep(100);
+            if (!File.Exists(res)) continue;
+            string[] r;
+            try { r = File.ReadAllLines(res, Encoding.UTF8); File.Delete(res); }
+            catch (IOException) { continue; }
+            for (int j = 1; j < r.Length; j++) Console.WriteLine(r[j]);
+            int code;
+            return r.Length > 0 && int.TryParse(r[0], out code) ? code : 1;
+        }
+        try { File.Delete(req); } catch (IOException) { }
+        Console.WriteLine("The network address was not changed: start the program from the applications menu of Linux.");
+        return 1;
+    }
+
+    static int Forward(string[] a)
+    {
+        StringBuilder args = new StringBuilder();
+        foreach (string s in a)
+        {
+            if (args.Length > 0) args.Append(' ');
+            if (s.Length > 0 && s.IndexOfAny(new char[] { ' ', '\t', '"' }) < 0) args.Append(s);
+            else args.Append('"').Append(s.Replace("\"", "\\\"")).Append('"');
+        }
+        ProcessStartInfo psi = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, "netsh.exe"), args.ToString());
+        psi.UseShellExecute = false;
+        using (Process p = Process.Start(psi))
+        {
+            p.WaitForExit();
+            return p.ExitCode;
+        }
+    }
+}
+CS_END
+}
+
+helper_guard_cs() {
+  cat <<'CS_END'
+// Closes the program's update window, stops its updater, says to update with the script.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
+
+static class Guard
+{
+    delegate bool EnumProc(IntPtr hwnd, IntPtr param);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc proc, IntPtr param);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr hwnd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr hwnd, StringBuilder text, int max);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr hwnd, out uint pid);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr hwnd, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int MessageBox(IntPtr hwnd, string text, string caption, uint type);
+    const uint WM_CLOSE = 0x0010;
+    const uint MB_ICONWARNING = 0x30, MB_SETFOREGROUND = 0x10000, MB_TOPMOST = 0x40000;
+
+    static string logFile;
+    static Thread notice;
+
+    static void Log(string s)
+    {
+        try { File.AppendAllText(logFile, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss ") + s + "\r\n"); } catch (IOException) { }
+    }
+
+    static void Notify(Dictionary<string, string> conf)
+    {
+        if (notice != null) return;   // once per run
+        string text = Get(conf, "message").Replace("\\n", "\n"), caption = Get(conf, "name");
+        notice = new Thread(delegate () { MessageBox(IntPtr.Zero, text, caption, MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST); });
+        notice.Start();
+    }
+
+    static string Get(Dictionary<string, string> conf, string key)
+    {
+        string v;
+        return conf.TryGetValue(key, out v) ? v : "";
+    }
+
+    static int Main(string[] args)
+    {
+        if (args.Length < 1) return 2;
+        string dir = AppDomain.CurrentDomain.BaseDirectory;
+        logFile = Path.Combine(dir, "guard-" + args[0] + ".log");
+        Dictionary<string, string> conf = new Dictionary<string, string>();
+        foreach (string line in File.ReadAllLines(Path.Combine(dir, "guard-" + args[0] + ".conf"), Encoding.UTF8))
+        {
+            int i = line.IndexOf('=');
+            if (i > 0 && !line.StartsWith("#")) conf[line.Substring(0, i).Trim()] = line.Substring(i + 1);
+        }
+        string program = Path.GetFileNameWithoutExtension(Get(conf, "exe"));
+        Regex title = Get(conf, "title") == "" ? null : new Regex(Get(conf, "title"));
+        Regex updater = Get(conf, "updater") == "" ? null : new Regex(Get(conf, "updater"), RegexOptions.IgnoreCase);
+        string updaterName = Get(conf, "updater_name");
+        // gated: only while a newer version is known, once
+        bool gated = Get(conf, "gated") == "1";
+        string newerFlag = Path.Combine(dir, "guard-" + args[0] + ".newer");
+        DateTime start = DateTime.Now, seen = DateTime.MinValue, alive = DateTime.MinValue;
+        HashSet<IntPtr> closed = new HashSet<IntPtr>();
+
+        while (true)
+        {
+            Process[] running = Process.GetProcessesByName(program);
+            if (running.Length > 0)
+            {
+                alive = DateTime.Now;
+                if (seen == DateTime.MinValue) seen = alive;
+            }
+            else if (seen == DateTime.MinValue)
+            {
+                if ((DateTime.Now - start).TotalSeconds > 300) break;   // the program did not start
+                Thread.Sleep(1000);
+                continue;
+            }
+            else if ((DateTime.Now - alive).TotalSeconds > 15) break;   // the updater starts as the program exits
+            HashSet<uint> pids = new HashSet<uint>();
+            foreach (Process p in running) pids.Add((uint)p.Id);
+
+            if (title != null && running.Length > 0
+                && (!gated || (closed.Count == 0 && (DateTime.Now - seen).TotalSeconds < 300 && File.Exists(newerFlag))))
+            {
+                EnumWindows(delegate (IntPtr hwnd, IntPtr param)
+                {
+                    uint pid;
+                    if (!IsWindowVisible(hwnd) || closed.Contains(hwnd)) return true;
+                    GetWindowThreadProcessId(hwnd, out pid);
+                    if (!pids.Contains(pid)) return true;
+                    StringBuilder sb = new StringBuilder(512);
+                    GetWindowText(hwnd, sb, sb.Capacity);
+                    if (!title.IsMatch(sb.ToString())) return true;
+                    closed.Add(hwnd);
+                    PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                    Log("closed the update window \"" + sb + "\"");
+                    Notify(conf);
+                    return true;
+                }, IntPtr.Zero);
+            }
+
+            if (updater != null && updaterName != "")
+            {
+                foreach (Process p in Process.GetProcessesByName(updaterName))
+                {
+                    string path;
+                    try { path = p.MainModule.FileName; } catch (Exception) { continue; }
+                    if (!updater.IsMatch(path)) continue;
+                    try { p.Kill(); Log("stopped the updater " + path); } catch (Exception e) { Log("could not stop " + path + ": " + e.Message); }
+                    Notify(conf);
+                }
+            }
+            Thread.Sleep(500);
+        }
+        if (notice != null) notice.Join();
+        return 0;
+    }
+}
+CS_END
+}
+
+helpers_dir() { echo "$BOTTLES_DIR/$1/drive_c/ProgramData/comelit-bottles"; }
+declare -A HELPERS
+build_helpers() {  # <bottle>: once per run, again only when the sources change
+  local b="$1" d sum csc='C:\windows\Microsoft.NET\Framework\v4.0.30319\csc.exe'
+  [[ -z "${HELPERS[$b]:-}" ]] || { [[ "${HELPERS[$b]}" == ok ]]; return; }
+  HELPERS[$b]=failed; d="$(helpers_dir "$b")"
+  dotnet_ok "$b" || return 1
+  mkdir -p "$d/src"
+  helper_netsh_cs >"$d/src/netsh.cs"; helper_guard_cs >"$d/src/comelit-guard.cs"
+  sum="$(cat "$d/src/netsh.cs" "$d/src/comelit-guard.cs" | sha256sum | cut -c1-16)"
+  if [[ "$(cat "$d/.built" 2>/dev/null)" != "$sum" || ! -f "$d/netsh.exe" || ! -f "$d/comelit-guard.exe" ]]; then
+    rm -f "$d/.built" "$d/netsh.exe" "$d/comelit-guard.exe"
+    c_info "$b: compiling the helpers (netsh bridge, update guard)"
+    bsh "$b" "cd '$d' && wine_run wine '$csc' /nologo /optimize /target:exe /out:netsh.exe 'src\\netsh.cs' \
+              && wine_run wine '$csc' /nologo /optimize /target:winexe /out:comelit-guard.exe 'src\\comelit-guard.cs'" \
+      >"$LOG_DIR/$b-helpers.log" 2>&1 || true
+    [[ -f "$d/netsh.exe" && -f "$d/comelit-guard.exe" ]] \
+      || { c_warn "$b: helpers not compiled (log: $LOG_DIR/$b-helpers.log)"; return 1; }
+    echo "$sum" >"$d/.built"
+    c_ok "$b: helpers compiled (netsh bridge, update guard)"
+  fi
+  HELPERS[$b]=ok
+}
+
+program_helpers() {  # <target> <exe>: netsh in the program folder, settings of the update guard
+  [[ "$1" != vipmanager ]] || vip_backup "$1"
+  local t="$1" exe="$2" b="${BOTTLE[$1]}" d own
+  d="$(helpers_dir "$b")"; own="$(dirname "$exe")/netsh.exe"
+  [[ -z "${NO_NET_BRIDGE:-}" || -z "${NO_UPDATE_GUARD:-}" ]] || { rm -f "$own"; return 0; }
+  build_helpers "$b" || return 0
+  if [[ -n "${NO_NET_BRIDGE:-}" ]]; then rm -f "$own"
+  elif ! cmp -s "$d/netsh.exe" "$own"; then cp -f "$d/netsh.exe" "$own"; fi
+  {
+    echo "# Generated by setup-comelit-bottles.sh"
+    echo "name=${TITLE[$t]}"
+    echo "exe=$(basename "$exe")"
+    echo "title=${UPD_TITLE[$t]:-}"
+    echo "gated=${UPD_GATED[$t]:-0}"
+    echo "updater_name=${UPD_NAME[$t]:-}"
+    echo "updater=${UPD_PATH[$t]:-}"
+    echo "message=${TITLE[$t]} is updated with the script, not from the program.\n\nThe update offered by the program has been stopped: it would replace the program without the backup of the bottle, without saving projects and settings and without the Wine setup the program needs.\n\nTo update, close ${TITLE[$t]} and run in a terminal:\n$SELF $t\n\nIf the script finds no update, the new version is not yet published on Comelit Pro."
+  } >"$d/guard-$t.conf"
+}
+
+net_apply() {  # <title> < netsh arguments, one per line
+  local title="$1" a=() i k name="" mode="" ip="" mask="" gw="" p=0 o err="" rc=0 type con act
+  mapfile -t a
+  for ((i = 4; i < ${#a[@]}; i++)); do   # interface ip|ipv4 set address ...
+    k="${a[i],,}"
+    case "$k" in
+      name=*) name="${a[i]#*=}" ;;
+      source=*) mode="${k#*=}" ;;
+      address=*|addr=*) ip="${k#*=}" ;;
+      mask=*) mask="${k#*=}" ;;
+      gateway=*) gw="${k#*=}" ;;
+      *=*) ;;   # store=, gwmetric=, type=
+      *) if [[ -z "$name" ]]; then name="${a[i]}"; elif [[ -z "$mode" ]]; then mode="$k"
+         elif [[ -z "$ip" ]]; then ip="$k"; elif [[ -z "$mask" ]]; then mask="$k"; elif [[ -z "$gw" ]]; then gw="$k"; fi ;;
+    esac
+  done
+  [[ "$gw" =~ ^(none|0\.0\.0\.0)$ ]] && gw=""
+  if ! command -v nmcli >/dev/null; then
+    printf '1\n%s\n' "NetworkManager (nmcli) not found: set the address of $name in the network settings of Linux"; return
+  fi
+  if ! type="$(nmcli -g GENERAL.TYPE device show "$name" 2>/dev/null)"; then
+    printf '1\n%s\n' "Network interface $name not found"; return
+  fi
+  con="Comelit $name"
+  case "$mode" in
+    static)
+      if [[ "$mask" =~ ^[0-9]{1,2}$ ]]; then p="$mask"
+      elif [[ "$mask" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+        for o in ${mask//./ }; do while (( o & 128 )); do p=$((p + 1)); o=$(( (o << 1) & 255 )); done; done
+      fi
+      [[ "$ip" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] && (( p > 0 && p <= 32 )) \
+        || { printf '1\n%s\n' "Address not valid: $ip $mask"; return; }
+      if [[ "$type" == ethernet ]]; then
+        if nmcli -g connection.id connection show "$con" >/dev/null 2>&1; then
+          err="$(nmcli connection modify "$con" ipv4.method manual ipv4.addresses "$ip/$p" ipv4.gateway "$gw" 2>&1)" || rc=1
+        else
+          err="$(nmcli connection add type ethernet ifname "$name" con-name "$con" connection.permissions "user:$USER" \
+                   connection.autoconnect no ipv4.method manual ipv4.addresses "$ip/$p" ipv4.gateway "$gw" ipv6.method ignore 2>&1)" || rc=1
+        fi
+        (( rc )) || err="$(nmcli --wait 4 connection up "$con" ifname "$name" 2>&1)" || rc=1
+      else
+        err="$(nmcli device modify "$name" ipv4.method manual ipv4.addresses "$ip/$p" ipv4.gateway "$gw" 2>&1)" || rc=1
+      fi ;;
+    dhcp)
+      act="$(nmcli -g GENERAL.CONNECTION device show "$name" 2>/dev/null)" || act=""
+      if [[ "$act" == "$con" ]]; then   # back to the connection NetworkManager picks (none without DHCP)
+        err="$(nmcli connection down "$con" 2>&1)" || rc=1
+        (( rc )) || nmcli --wait 4 device connect "$name" >/dev/null 2>&1 || true
+      else
+        err="$(nmcli device modify "$name" ipv4.method auto ipv4.addresses "" ipv4.gateway "" 2>&1)" \
+          || err="$(nmcli --wait 4 device connect "$name" 2>&1)" || rc=1
+      fi ;;
+    *) printf '1\n%s\n' "netsh: not supported: ${a[*]}"; return ;;
+  esac
+  if (( rc == 0 )); then
+    if [[ "$mode" == dhcp ]]; then o="$name: address from DHCP"; else o="$name: $ip/$p${gw:+, gateway $gw}"; fi
+    printf '0\nOk.\n'
+  else
+    o="$name: address not changed: ${err//$'\n'/ }"
+    printf '1\n%s\n' "$o"
+  fi
+  if command -v notify-send >/dev/null; then notify-send "$title" "$o" >/dev/null 2>&1 || true; fi
+}
+
+net_bridge() {  # <spool> <title> <program process regex>: answers netsh while the program runs
+  local spool="$1" title="$2" pat="$3" f w n=0 seen=""
+  mkdir -p "$spool"
+  while :; do
+    if pgrep -u "$(id -u)" -f -- "$pat" >/dev/null; then seen=1; n=0
+    elif [[ -n "$seen" ]] || (( ++n > 1200 )); then break; fi   # not started in 5 minutes
+    for f in "$spool"/*.req; do
+      [[ -e "$f" ]] || continue
+      w="${f%.req}.work"; mv "$f" "$w" 2>/dev/null || continue   # another launcher took it
+      net_apply "$title" <"$w" >"${f%.req}.part" 2>/dev/null
+      mv -f "${f%.req}.part" "${f%.req}.res"; rm -f "$w"
+    done
+    find "$spool" -maxdepth 1 -name '*.res' -mmin +2 -delete 2>/dev/null || true   # not collected
+    sleep 0.25
+  done
 }
 
 # -----------------------------------------------------------------------------
@@ -1381,7 +1835,7 @@ prepare_bottle() {  # create, dependencies (deps runner), COM ports; the Wine ru
   fi
   create_bottle "$b"
   if [[ -n "${TDEPS[$b]}" ]]; then install_deps "$b" "${TDEPS[$b]}"; else c_ok "$b: dependencies installed"; fi
-  ! dotnet_ok "$b" || dotnet_host_config "$b"
+  if dotnet_ok "$b"; then dotnet_host_config "$b"; dotnet_no_ngen_service "$b"; fi
   set_virtual_desktop "$b"
   set_window_focus "$b"; set_window_frame "$b"
   ! bottle_serial "$b" || setup_serial "$b"
