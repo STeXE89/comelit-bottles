@@ -1,7 +1,7 @@
 # Changelog
 All notable changes to Comelit software on Bottles (Linux). Dates are release dates (YYYY-MM-DD); authors are listed in [AUTHORS](AUTHORS).
 
-## [Unreleased]
+## [1.4.1] - 2026-12-11
 ### Changed
 - An available update shows the installed version and the version of the update (`3.0.89 → 3.1.0.43`), in the run and in `--check`
 

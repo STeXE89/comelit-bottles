@@ -1,6 +1,6 @@
 # Comelit software on Bottles (Linux)
 
-Version 1.4.0, released 2026-12-09.
+Version 1.4.1, released 2026-12-11.
 
 Comelit VIP Manager, Safe Manager and Simple Prog are desktop programs developed for Windows. This script lets you install and use them on Linux:
 
