@@ -1,6 +1,13 @@
 # Changelog
 All notable changes to Comelit software on Bottles (Linux). Dates are release dates (YYYY-MM-DD); authors are listed in [AUTHORS](AUTHORS).
 
+## [Unreleased]
+### Changed
+- An available update shows the installed version and the version of the update (`3.0.89 → 3.1.0.43`), in the run and in `--check`
+
+### Fixed
+- Safe Manager "zip not found": its download is no longer listed on its Comelit Pro category page; when a category page lists no zip, the program is looked for with the portal search
+
 ## [1.4.0] - 2026-12-09
 ### Added
 - Update guard: the update windows of the programs are closed (Cancel) and their own updaters stopped, with a message to update with the script, which keeps the backup, the data and the Wine setup (`NO_UPDATE_GUARD=1` turns it off)

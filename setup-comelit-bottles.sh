@@ -111,6 +111,8 @@ profile safemanager Comelit-SafeManager "Comelit Safe Manager" "$PRO/antintrusio
 profile simpleprog  Comelit-SimpleProg  "Comelit Simple Prog"  "$PRO/domotica/software-3/simpleprog" \
         'sw-simpleprog*.zip' 'Setup_SimpleProg*.exe' 1 'simple.?prog'
 ALL_TARGETS=(vipmanager safemanager simpleprog)
+# portal search, when the category page lists no zip (the download moved to another category)
+declare -A SEARCH=( [vipmanager]="vip manager" [safemanager]="safe manager" [simpleprog]="simpleprog" )
 # Program data under drive_c: the installers ship the project database as a file of the
 # package, so an update removes it and puts an empty one back (Safe Manager: the projects).
 # Safe Manager keeps the open projects in an XPO store in the temporary folder when it
@@ -507,17 +509,20 @@ pro_download() {  # <target> <file>: resumable download, signing in again if the
 # R_STATUS: offline | unreachable | not-found | current | newer | downloaded | new | pinned
 declare -A R_URL R_HREF R_FILE R_VER R_DATE R_SIZE R_LOCAL R_STATUS
 remote_check() {
-  local t="$1" html="$CACHE_DIR/page-$1.html" raw="" href h meta z inst code try
+  local t="$1" html="$CACHE_DIR/page-$1.html" raw="" href h meta z inst code try url
   R_STATUS[$t]=offline; R_LOCAL[$t]=""; R_SIZE[$t]=0
   if [[ -n "${PIN_FILE[$t]:-}" ]]; then R_STATUS[$t]=pinned; return 0; fi
   [[ -z "${OFFLINE:-}" ]] && command -v curl >/dev/null || return 0
   for try in 1 2; do
-    code="$(fetch_page "${PAGE[$t]}" "$html")"
-    [[ "$code" != 000 ]] || { R_STATUS[$t]=unreachable; return 0; }
-    while IFS= read -r h; do
-      if matches "${h%%\?*}" "${ZIP[$t]}"; then raw="$h"; break; fi
-    done < <([[ "$code" != 200 ]] || { grep -oE "https://[^\"'<> ]+\.zip(\?[^\"'<> ]*)?" "$html" || true; } | awk '!s[$0]++')
-    [[ -z "$raw" && $try == 1 && "$code" =~ ^(200|401|403)$ ]] && pro_login || break
+    for url in "${PAGE[$t]}" "$PRO?s=${SEARCH[$t]// /+}"; do
+      code="$(fetch_page "$url" "$html")"
+      [[ "$code" != 000 ]] || { R_STATUS[$t]=unreachable; return 0; }
+      while IFS= read -r h; do
+        if matches "${h%%\?*}" "${ZIP[$t]}"; then raw="$h"; break; fi
+      done < <([[ "$code" != 200 ]] || { grep -oE "https://[^\"'<> ]+\.zip(\?[^\"'<> ]*)?" "$html" || true; } | awk '!s[$0]++')
+      [[ -z "$raw" ]] || break 2
+    done
+    [[ $try == 1 && "$code" =~ ^(200|401|403)$ ]] && pro_login || break
   done
   if [[ -z "$raw" ]]; then
     if [[ "$code" == 200 ]]; then R_STATUS[$t]=not-found; else R_STATUS[$t]=unreachable; fi
@@ -1756,17 +1761,18 @@ status() {
 }
 
 remote_msg() {  # one-line status of remote_check for <target>
-  local t="$1" inst; inst="$(version_of "$t")"
+  local t="$1" inst up; inst="$(version_of "$t")"
+  up="${inst:-?} → ${R_VER[$t]:-${R_DATE[$t]:-?}}"
   case "${R_STATUS[$t]}" in
     pinned)      pin_msg "$t" ;;
     offline)     echo "online check disabled" ;;
     unreachable) echo "Comelit Pro not reachable" ;;
-    not-found)   echo "zip not found on ${PAGE[$t]}" ;;
+    not-found)   echo "zip not found on ${PAGE[$t]} nor in the portal search" ;;
     current)     echo "up to date" ;;
     newer)       if [[ "$(cat "$STATE_DIR/$t.keep" 2>/dev/null)" == "$inst" ]]; then echo "newer than the official release: kept"
-                 else echo "NEWER than the official release (asks to downgrade)"; fi ;;
-    downloaded)  [[ -n "$inst" ]] && echo "downloaded, ready to install" || echo "downloaded, not installed" ;;
-    new)         [[ -n "$inst" ]] && echo "UPDATE AVAILABLE" || echo "available, not installed" ;;
+                 else echo "NEWER than the official release (asks to downgrade: $up)"; fi ;;
+    downloaded)  [[ -n "$inst" ]] && echo "update downloaded, ready to install: $up" || echo "downloaded, not installed" ;;
+    new)         [[ -n "$inst" ]] && echo "UPDATE AVAILABLE: $up" || echo "available, not installed" ;;
   esac
 }
 
@@ -1871,7 +1877,7 @@ run_target() {
 }
 
 main() {
-  local cmd=install targets=() t t0
+  local cmd=install targets=() t t0 m
   if [[ ! "${1:-}" =~ ^(-h|--help|-V|--version)$ ]]; then   # --help and --version print their own
     version; echo
     case "${1:-}" in
@@ -1936,7 +1942,10 @@ main() {
   done
   for t in "${targets[@]}"; do
     remote_check "$t"
-    [[ "${R_STATUS[$t]}" == offline ]] || c_info "  $t: ${R_VER[$t]:+rel. ${R_VER[$t]} (${R_DATE[$t]}) }$(remote_msg "$t")"
+    if [[ "${R_STATUS[$t]}" != offline ]]; then
+      m="$(remote_msg "$t")"
+      [[ "$m" == *→* ]] && c_info "  $t: $m (${R_DATE[$t]:-?})" || c_info "  $t: ${R_VER[$t]:+rel. ${R_VER[$t]} (${R_DATE[$t]}) }$m"
+    fi
   done
   for t in "${targets[@]}"; do pin_confirm "$t"; newer_confirm "$t"; done
 
